@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExpressionSpecification, GeoJSONSource, Map as MlMap, MapGeoJSONFeature } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import type { ApiVehicle, Departure, Journey, Mode, PlanEndpoint, PlanNotice, PlanResponse, RouteStop, StopSummary, TripRoute, VehiclesResponse } from "@/lib/types";
+import type { ApiVehicle, Departure, Journey, Mode, PlanEndpoint, PlanNotice, PlanResponse, RouteStop, StopSummary, TripRoute, VehiclesResponse, VehiclesUnchanged } from "@/lib/types";
 import { boundsOf, tripRouteGeo } from "@/lib/routeGeo";
 import { endpointCoords, endpointParams, journeyGeo, journeyPoints } from "@/lib/journeyGeo";
 import { registerServiceWorker } from "@/lib/push";
@@ -15,6 +15,7 @@ import { PlannerPanel } from "./PlannerPanel";
 import { StatusPill, type Status } from "./StatusPill";
 import { StopSheet } from "./StopSheet";
 import { VehicleSheet } from "./VehicleSheet";
+import { pollWhileVisible } from "@/lib/poll";
 import { useWheelchair } from "@/lib/preferences";
 
 // De backend ververst elke 20s; door vaker te vragen zien we nieuwe posities sneller.
@@ -85,7 +86,7 @@ export function LiveMap() {
   const animStartRef = useRef(0);
   const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef(0);
-  const lastLoadKeyRef = useRef("");
+  const lastLoadRef = useRef<{ view: string; updatedAt: number } | null>(null);
   // Verschil tussen server- en browserklok, zodat extrapoleren vanaf de GPS-tijd klopt.
   const clockOffsetRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -105,8 +106,6 @@ export function LiveMap() {
   const [plan, setPlan] = useState<{ key: string; journeys: Journey[]; notice?: PlanNotice } | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const [selectedJourney, setSelectedJourney] = useState<number | null>(null);
-  // Reis die iemand via een link (/?reis=<code>) met je deelt.
-  const [shared, setShared] = useState<{ id: string; journey: Journey | null; error?: string } | null>(null);
   const [locationError, setLocationError] = useState<string | null>(null);
   // Telt op als "Mijn locatie" als vertrekpunt mislukt: dan gaat de cursor naar het Van-veld.
   const [focusFrom, setFocusFrom] = useState(0);
@@ -230,17 +229,18 @@ export function LiveMap() {
 
     try {
       const paths = map.getZoom() >= PATHS_MIN_ZOOM ? 1 : 0;
-      const res = await fetch(`/api/vehicles?bbox=${bbox}&paths=${paths}`, { signal: controller.signal });
+      // Zelfde kaartvlak als net? Dan alleen de lijst als er iets nieuws is.
+      const view = `${bbox}|${paths}`;
+      const since = lastLoadRef.current?.view === view ? `&since=${lastLoadRef.current.updatedAt}` : "";
+      const res = await fetch(`/api/vehicles?bbox=${bbox}&paths=${paths}${since}`, { signal: controller.signal });
       if (!res.ok) throw new Error(res.status === 503 ? "Backend is nog aan het opstarten…" : `HTTP ${res.status}`);
-      const data: VehiclesResponse = await res.json();
+      const data: VehiclesResponse | VehiclesUnchanged = await res.json();
 
       clockOffsetRef.current = data.serverTime - Date.now();
-      const key = `${data.updatedAt}|${bbox}|${paths}`;
-      if (key === lastLoadKeyRef.current) return;
-      lastLoadKeyRef.current = key;
-
-      applyVehicles(data.vehicles);
       setStatus({ state: "ok", updatedAt: data.updatedAt });
+      if ("unchanged" in data) return;
+      lastLoadRef.current = { view, updatedAt: data.updatedAt };
+      applyVehicles(data.vehicles);
 
       const selectedId = selectedIdRef.current;
       if (selectedId) {
@@ -253,7 +253,7 @@ export function LiveMap() {
       const message = err instanceof Error ? err.message : String(err);
       setStatus((s) => ({
         state: "error",
-        message: message.startsWith("HTTP 5") || message.includes("fetch") ? "Backend niet bereikbaar. Draait `npm run dev` in backend/?" : message,
+        message: message.startsWith("HTTP 5") || message.includes("fetch") ? "Geen verbinding met de server." : message,
         updatedAt: s.state === "ok" ? s.updatedAt : undefined,
       }));
     }
@@ -310,7 +310,7 @@ export function LiveMap() {
     let cancelled = false;
     let map: MlMap | undefined;
     let moveTimer: ReturnType<typeof setTimeout> | undefined;
-    let refreshTimer: ReturnType<typeof setInterval> | undefined;
+    let stopRefresh: (() => void) | undefined;
 
     (async () => {
       // maplibre-gl gebruikt `window`, dus pas in de browser laden.
@@ -606,14 +606,14 @@ export function LiveMap() {
         setMapReady(true);
         void load();
         void loadStops();
-        refreshTimer = setInterval(load, REFRESH_MS);
+        stopRefresh = pollWhileVisible(load, REFRESH_MS);
       });
     })();
 
     return () => {
       cancelled = true;
       clearTimeout(moveTimer);
-      clearInterval(refreshTimer);
+      stopRefresh?.();
       abortRef.current?.abort();
       stopsAbortRef.current?.abort();
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
@@ -742,50 +742,20 @@ export function LiveMap() {
           setPlan({ key: planKey, journeys: data.journeys, notice: data.notice });
           setPlanError(null);
         })
-        .catch(() => !controller.signal.aborted && setPlanError("Plannen mislukt. Draait de backend?"));
+        .catch(() => !controller.signal.aborted && setPlanError("Plannen lukt nu niet. We proberen het zo opnieuw."));
     };
-    run();
-    const timer = planTime ? undefined : setInterval(run, REPLAN_MS);
+    if (planTime) run();
+    const stop = planTime ? undefined : pollWhileVisible(run, REPLAN_MS);
     return () => {
-      clearInterval(timer);
+      stop?.();
       controller.abort();
     };
   }, [from, to, planTime, planArriveBy, wheelchair, planKey]);
 
-  // Gedeelde reis uit de link laden, en elke minuut opnieuw (actuele treintijden en meldingen).
-  useEffect(() => {
-    const id = new URLSearchParams(window.location.search).get("reis");
-    if (!id) return;
-    let stopped = false;
-    const load = () =>
-      fetch(`/api/share/${encodeURIComponent(id)}`)
-        .then((res) => (res.ok ? (res.json() as Promise<{ journey: Journey }>) : Promise.reject(new Error(String(res.status)))))
-        .then((data) => !stopped && setShared({ id, journey: data.journey }))
-        .catch((err: Error) => {
-          if (stopped) return;
-          const error = err.message === "404" ? "Deze gedeelde reis bestaat niet (meer)." : "De gedeelde reis kon niet geladen worden.";
-          setShared((s) => (s?.journey ? s : { id, journey: null, error }));
-        });
-    void load();
-    const timer = setInterval(load, REPLAN_MS);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, []);
-
-  const closeShared = useCallback(() => {
-    setShared(null);
-    window.history.replaceState(null, "", "/");
-  }, []);
-
-  // Zelf een bestemming kiezen gaat voor een gedeelde reis.
-  const showShared = !!shared && !to;
-  const journeys = showShared ? (shared.journey ? [shared.journey] : null) : plan && plan.key === planKey ? plan.journeys : null;
+  const journeys = plan && plan.key === planKey ? plan.journeys : null;
   // Ook zonder vertrekpunt naar de gekozen bestemming vliegen.
   const toKey = to ? JSON.stringify(endpointParams("to", to)) : null;
-  const activeJourney = showShared ? (shared.journey ?? undefined) : selectedJourney !== null ? journeys?.[selectedJourney] : undefined;
-  const sharedLoaded = showShared && !!shared.journey;
+  const activeJourney = selectedJourney !== null ? journeys?.[selectedJourney] : undefined;
 
   // Live voertuigen van alle ritten in de reisopties.
   const journeyTripIds = [...new Set((journeys ?? []).flatMap((j) => j.legs.flatMap((l) => (l.type === "transit" ? [l.tripId] : []))))].join(",");
@@ -800,10 +770,9 @@ export function LiveMap() {
         .then((data) => data && setJourneyVehicles(new Map(data.vehicles.flatMap((v) => (v.tripId ? [[v.tripId, v]] : [])))))
         .catch(() => {});
     };
-    load();
-    const timer = setInterval(load, JOURNEY_VEHICLES_MS);
+    const stop = pollWhileVisible(load, JOURNEY_VEHICLES_MS);
     return () => {
-      clearInterval(timer);
+      stop();
       controller.abort();
     };
   }, [journeyTripIds]);
@@ -812,12 +781,12 @@ export function LiveMap() {
   useEffect(() => {
     const map = mapRef.current;
     if (!mapReady || !map) return;
-    map.getSource<GeoJSONSource>("journey")?.setData(journeyGeo(activeJourney, showShared ? null : from, showShared ? null : to));
+    map.getSource<GeoJSONSource>("journey")?.setData(journeyGeo(activeJourney, from, to));
     journeyTripsRef.current = activeJourney
       ? new Set(activeJourney.legs.flatMap((l) => (l.type === "transit" ? [l.tripId] : [])))
       : null;
     render(progressAt(performance.now()));
-  }, [mapReady, activeJourney, from, to, showShared, render]);
+  }, [mapReady, activeJourney, from, to, render]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -835,7 +804,7 @@ export function LiveMap() {
     map.fitBounds(bounds, { padding: pad, maxZoom: 16, duration: 900 });
     // Alleen bij een andere reis of ander begin/eind opnieuw inzoomen, niet bij elke herplanning.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedJourney, planKey, toKey, sharedLoaded, mapReady]);
+  }, [selectedJourney, planKey, toKey, mapReady]);
 
   const showVehicle = useCallback((vehicle: ApiVehicle) => {
     mapRef.current?.flyTo({ center: [vehicle.lng, vehicle.lat], zoom: Math.max(mapRef.current.getZoom(), 15), duration: 900 });
@@ -910,22 +879,6 @@ export function LiveMap() {
         {/* Alleen tonen als er iets mis is (backend onbereikbaar), anders is de kaart zelf genoeg. */}
         {status.state === "error" && <StatusPill status={status} visibleCount={visibleCount} />}
       </div>
-
-      {!selected && !selectedStop && showShared && (
-        <JourneySheet
-          shared
-          journeys={journeys}
-          loading={!shared.journey && !shared.error}
-          error={shared.error ?? null}
-          selected={0}
-          vehicles={journeyVehicles}
-          onSelect={() => {}}
-          onShowVehicle={showVehicle}
-          onClose={closeShared}
-          routeSaved={false}
-          onToggleRoute={() => {}}
-        />
-      )}
 
       {!selected && !selectedStop && to && (
         <JourneySheet

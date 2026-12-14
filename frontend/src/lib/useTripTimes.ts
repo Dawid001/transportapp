@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { pollWhileVisible } from "./poll";
 import type { StopTime, TripStopTimes } from "./types";
 
 // De backend haalt verwachte tijden eens per minuut op; elke 30 s vragen pikt dat snel genoeg op.
@@ -21,10 +22,9 @@ export function useTripTimes(tripId: string | undefined): TripStopTimes | null {
         .then((data) => data && setTimes(data))
         .catch(() => {});
     };
-    load();
-    const timer = setInterval(load, REFRESH_MS);
+    const stop = pollWhileVisible(load, REFRESH_MS);
     return () => {
-      clearInterval(timer);
+      stop();
       controller.abort();
     };
   }, [tripId]);

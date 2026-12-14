@@ -1,3 +1,4 @@
+import { USER_AGENT } from "./userAgent.js";
 import GtfsRealtimeBindings from "gtfs-realtime-bindings";
 
 const { transit_realtime } = GtfsRealtimeBindings;
@@ -39,7 +40,7 @@ export class RateLimitError extends Error {}
  * is de feed niet veranderd, dan krijg je `null` terug (HTTP 304).
  */
 export async function fetchVehicles(etag?: string): Promise<FeedResult | null> {
-  const headers: Record<string, string> = { "User-Agent": "live-ov-dev" };
+  const headers: Record<string, string> = { "User-Agent": USER_AGENT };
   if (etag) headers["If-None-Match"] = etag;
 
   const res = await fetch(FEED_URL, { headers });

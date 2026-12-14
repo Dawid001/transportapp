@@ -1,3 +1,4 @@
+import { USER_AGENT } from "./userAgent.js";
 import GtfsRealtimeBindings from "gtfs-realtime-bindings";
 import { RateLimitError } from "./fetchVehicles.js";
 
@@ -31,7 +32,7 @@ export function createAlerts(nsKey: string | undefined) {
 
   /** OVapi-meldingen ophalen (valt binnen de OVapi rate limit; aanroepen vanuit de poller). */
   async function pollOvapi(): Promise<string> {
-    const headers: Record<string, string> = { "User-Agent": "live-ov-dev" };
+    const headers: Record<string, string> = { "User-Agent": USER_AGENT };
     if (ov?.etag) headers["If-None-Match"] = ov.etag;
     const res = await fetch(OVAPI_URL, { headers });
     if (res.status === 304) return "Meldingen ongewijzigd (304)";

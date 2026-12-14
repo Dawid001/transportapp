@@ -232,3 +232,21 @@ OVapi publiceert elke nacht een nieuwe dienstregeling, en de ritnummers in de li
 De VAPID-sleutels worden bij de eerste start gemaakt in `backend/data/vapid.json`; gevolgde reizen staan in `data/watches.json` (beide buiten git). Endpoints: `GET /api/push/key`, `POST /api/watch`, `DELETE /api/watch/:id`, `POST /api/push/test`.
 
 **Let op, HTTPS**: installeren, meldingen en "Mijn locatie" werken alleen via een beveiligde verbinding. Op je eigen computer telt `http://localhost:3000` als veilig. Een telefoon die de app via `http://192.168.x.x:3000` opent niet: daarvoor is hosting met HTTPS nodig (of een HTTPS-tunnel).
+
+## Dataverbruik en beveiliging
+
+- Antwoorden worden gecomprimeerd (brotli of gzip). Alle voertuigen van Nederland: van 1,78 MB naar ~0,18 MB. Met `since=` (de `updatedAt` van het vorige antwoord) krijg je alleen `{unchanged: true}` als er niets nieuws is, en met het scherm uit haalt de app niets op.
+- Limieten per bezoeker, zie `limits` in `backend/src/server.ts`. Te veel verzoeken geeft HTTP 429 met `Retry-After`.
+- De backend luistert alleen op deze computer (`BACKEND_HOST`, standaard `127.0.0.1`); de frontend stuurt `/api` door.
+- `PROXY_HOPS`: aantal eigen proxy's dat het adres van de bezoeker achteraan `X-Forwarded-For` zet. Standaard 0: de header wordt genegeerd, want een bezoeker kan hem zelf verzinnen. **Pas instellen bij online zetten**, anders delen alle bezoekers één limiet.
+- Meldingen gaan alleen naar de pushdiensten van Google, Mozilla, Microsoft en Apple (`backend/src/validate.ts`).
+- In het logboek staat niet wie waarheen reist.
+
+## Tests
+
+```bash
+cd backend
+npm test
+```
+
+De planner wordt getest op een klein verzonnen netwerk (`backend/test/network.ts`), zodat de uitkomst precies vaststaat.

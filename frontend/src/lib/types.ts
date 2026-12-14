@@ -9,17 +9,11 @@ export type ApiVehicle = {
   mode: Mode;
   line?: string;
   headsign?: string;
-  routeColor?: string;
-  routeTextColor?: string;
   lat: number;
   lng: number;
-  directionId?: number;
   status?: string;
   currentStopSequence?: number;
-  stopId?: string;
   tripId?: string;
-  routeId?: string;
-  shapeId?: string;
   timestamp?: number;
   /** Geschatte snelheid over de route (m/s). */
   speed?: number;
@@ -38,6 +32,9 @@ export type VehiclesResponse = {
   count: number;
   vehicles: ApiVehicle[];
 };
+
+/** Antwoord op `since=` als er niets nieuws is. */
+export type VehiclesUnchanged = { unchanged: true; updatedAt: number; serverTime: number };
 
 export type LngLat = [number, number];
 export type RouteStop = { sequence: number; id: string; name: string; lat: number; lng: number };

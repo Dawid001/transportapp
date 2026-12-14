@@ -1,3 +1,4 @@
+import { createRateLimiter } from "./rateLimit.js";
 import type { StopIndex } from "./stopIndex.js";
 
 /**
@@ -9,6 +10,9 @@ import type { StopIndex } from "./stopIndex.js";
 const BASE = "https://gateway.apiportal.ns.nl/reisinformatie-api/api";
 const CACHE_MS = 60_000;
 const MATCH_RADIUS_M = 600;
+const TIMEOUT_MS = 6000;
+/** Bovengrens voor alle bezoekers samen; daarboven tonen we de dienstregeling zonder NS-realtime. */
+const MAX_CALLS_PER_MIN = 120;
 
 export type TrainTime = {
   planned: number;
@@ -68,6 +72,13 @@ export function createNsRealtime(apiKey: string, stops: StopIndex) {
     codeByStop = next;
     return matched;
   }
+  const budget = createRateLimiter({ perMinute: MAX_CALLS_PER_MIN });
+  /** Verzoek aan NS, binnen het budget en met een tijdslimiet (plannen wacht erop). */
+  function request(path: string): Promise<Response> {
+    if (budget.take()) throw new Error("budget per minuut op, even geen NS-realtime");
+    return fetch(`${BASE}/${path}`, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
+  }
+
   const cache = new Map<string, { at: number; data: Promise<Map<string, TrainTime>> }>();
   const runCache = new Map<string, { at: number; data: Promise<TrainRun | null> }>();
 
@@ -87,7 +98,7 @@ export function createNsRealtime(apiKey: string, stops: StopIndex) {
   void loadStations();
 
   async function fetchBoard(kind: "departures" | "arrivals", code: string): Promise<Map<string, TrainTime>> {
-    const res = await fetch(`${BASE}/v2/${kind}?station=${encodeURIComponent(code)}&maxJourneys=60`, { headers });
+    const res = await request(`v2/${kind}?station=${encodeURIComponent(code)}&maxJourneys=60`);
     if (!res.ok) throw new Error(`NS ${kind} ${code}: HTTP ${res.status}`);
     const body = (await res.json()) as { payload?: Record<string, NsJourney[]> };
     const out = new Map<string, TrainTime>();
@@ -107,7 +118,7 @@ export function createNsRealtime(apiKey: string, stops: StopIndex) {
 
   async function fetchRun(trainNumber: string, when: number): Promise<TrainRun | null> {
     const at = encodeURIComponent(new Date(when * 1000).toISOString());
-    const res = await fetch(`${BASE}/v2/journey?train=${encodeURIComponent(trainNumber)}&dateTime=${at}`, { headers });
+    const res = await request(`v2/journey?train=${encodeURIComponent(trainNumber)}&dateTime=${at}`);
     if (!res.ok) throw new Error(`NS journey ${trainNumber}: HTTP ${res.status}`);
     const body = (await res.json()) as { payload?: { stops?: NsJourneyStop[] } };
     const stops = (body.payload?.stops ?? [])

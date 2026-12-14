@@ -1,3 +1,4 @@
+import { USER_AGENT } from "./userAgent.js";
 import GtfsRealtimeBindings from "gtfs-realtime-bindings";
 import { RateLimitError } from "./fetchVehicles.js";
 
@@ -33,7 +34,7 @@ const has = (obj: object | null | undefined, key: string) => !!obj && Object.has
  * Met `etag` een conditional request: `null` als de feed niet veranderd is.
  */
 export async function fetchTripUpdates(etag?: string): Promise<{ etag?: string; updates: Map<string, TripUpdateInfo> } | null> {
-  const headers: Record<string, string> = { "User-Agent": "live-ov-dev" };
+  const headers: Record<string, string> = { "User-Agent": USER_AGENT };
   if (etag) headers["If-None-Match"] = etag;
 
   const res = await fetch(FEED_URL, { headers });

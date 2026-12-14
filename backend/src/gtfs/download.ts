@@ -1,3 +1,4 @@
+import { USER_AGENT } from "../userAgent.js";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -13,7 +14,7 @@ export async function downloadGtfs(): Promise<boolean> {
   mkdirSync(DATA_DIR, { recursive: true });
   const meta: ZipMeta = existsSync(GTFS_ZIP) && existsSync(GTFS_ZIP_META) ? JSON.parse(readFileSync(GTFS_ZIP_META, "utf8")) : {};
 
-  const headers: Record<string, string> = { "User-Agent": "live-ov-dev" };
+  const headers: Record<string, string> = { "User-Agent": USER_AGENT };
   if (meta.etag) headers["If-None-Match"] = meta.etag;
   if (meta.lastModified) headers["If-Modified-Since"] = meta.lastModified;
 

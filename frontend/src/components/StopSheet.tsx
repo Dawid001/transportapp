@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { pollWhileVisible } from "@/lib/poll";
 import type { Departure, DeparturesResponse, StopSummary } from "@/lib/types";
 import { AlertList } from "./AlertList";
 import { useFavorites } from "@/lib/favorites";
@@ -43,10 +44,9 @@ export function StopSheet({ stop, onClose, onShowTrip, onPlanTo, onPlanFrom }: P
         })
         .catch(() => !controller.signal.aborted && setError(true));
     };
-    load();
-    const timer = setInterval(load, REFRESH_MS);
+    const stopPolling = pollWhileVisible(load, REFRESH_MS);
     return () => {
-      clearInterval(timer);
+      stopPolling();
       controller.abort();
     };
   }, [stop.id]);

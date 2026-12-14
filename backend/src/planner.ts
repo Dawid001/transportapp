@@ -566,7 +566,8 @@ export function createPlanner({ db, timetable, lookup, realtime, lineLabel, trip
       depTime = Math.max(depTime + 60, earliest + 60);
     }
 
-    console.log(`Planner: ${from.name} → ${to.name}: ${journeys.length} opties in ${Date.now() - started} ms`);
+    // Zonder namen: in het logboek hoort niet te staan wie waarheen gaat.
+    console.log(`Planner: ${journeys.length} opties in ${Date.now() - started} ms`);
     // Opties waarbij je eerder vertrekt maar niet eerder aankomt dan een andere optie, weglaten
     // (bv. 's nachts de laatste trein nemen en dan uren op de eerste bus wachten). Lopen blijft staan.
     const transitOnly = journeys.filter((j) => j.legs.some((l) => l.type === "transit"));
@@ -579,6 +580,9 @@ export function createPlanner({ db, timetable, lookup, realtime, lineLabel, trip
     );
     return useful.sort((a, b) => a.departure - b.departure || a.arrival - b.arrival).slice(0, count + 1);
   }
+
+  /** Staat de dienstregeling van dit tijdstip al in het geheugen? Zo niet, dan duurt plannen ~2 s langer. */
+  const isLoaded = (time: number) => dayCache.has(dateOf(time));
 
   /** Dienstregeling van vandaag alvast klaarzetten, zodat de eerste zoekopdracht niet wacht. */
   const warm = () => void raptorDay(dateOf(Date.now() / 1000));
@@ -625,11 +629,11 @@ export function createPlanner({ db, timetable, lookup, realtime, lineLabel, trip
       }
     }
     const onTime = [...found.values()].sort((a, b) => a.departure - b.departure || a.arrival - b.arrival);
-    console.log(`Planner: aankomen om voor ${from.name} → ${to.name} in ${Date.now() - started} ms`);
+    console.log(`Planner: aankomen om in ${Date.now() - started} ms`);
     return onTime.slice(-count);
   }
 
-  return { plan, arriveBy, warm };
+  return { plan, arriveBy, warm, isLoaded };
 }
 
 /** Dienstdag (YYYYMMDD) waarin een moment valt; vóór 04:00 hoort het nog bij de vorige dag voor nachtritten. */

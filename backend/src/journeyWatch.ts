@@ -16,6 +16,8 @@ import { DATA_DIR } from "./gtfs/paths.js";
 const VAPID_FILE = path.join(DATA_DIR, "vapid.json");
 const WATCHES_FILE = path.join(DATA_DIR, "watches.json");
 const CHECK_MS = 30_000;
+/** Zoveel reizen volgen we tegelijk; daarboven vallen de oudste af. */
+const MAX_WATCHES = 5000;
 const LEAVE_BUFFER_S = 120; // 2 min speling bij "vertrek nu"
 const ARRIVING_S = 150; // "komt over 2 min"
 const ALIGHT_S = 120; // "stap uit bij de volgende halte"
@@ -89,7 +91,7 @@ export function createJourneyWatcher(realtime: LegRealtime) {
     watch.sent.push(key);
     try {
       await webpush.sendNotification(watch.subscription, JSON.stringify({ title, body, tag: `${watch.id}:${key}`, url: "/" }), { TTL: 300, urgency: "high" });
-      console.log(`[Push] ${title} — ${body}`);
+      console.log(`[Push] Melding verstuurd (${key})`);
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode;
       // 404/410: abonnement bestaat niet meer (app verwijderd, meldingen uitgezet).
@@ -174,6 +176,7 @@ export function createJourneyWatcher(realtime: LegRealtime) {
       watches = watches.filter((w) => w.subscription.endpoint !== subscription.endpoint);
       const id = randomUUID();
       watches.push({ id, subscription, legs, sent: [], lastDelay: {} });
+      if (watches.length > MAX_WATCHES) watches = watches.slice(-MAX_WATCHES);
       save();
       void check();
       return id;
@@ -181,9 +184,6 @@ export function createJourneyWatcher(realtime: LegRealtime) {
     unwatch(id: string) {
       watches = watches.filter((w) => w.id !== id);
       save();
-    },
-    async test(subscription: PushSubscription) {
-      await webpush.sendNotification(subscription, JSON.stringify({ title: "Meldingen staan aan", body: "Je krijgt bericht als je moet vertrekken, bij vertraging en bij het uitstappen.", tag: "test", url: "/" }));
     },
   };
 }

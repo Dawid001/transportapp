@@ -4,14 +4,16 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import path from "node:path";
 import { createBearingTracker } from "./bearing.js";
 import { fetchVehicles, RateLimitError } from "./fetchVehicles.js";
+import { clientIp, HttpError, readJson, sendJson } from "./http.js";
+import { createRateLimiter, type RateLimiter } from "./rateLimit.js";
+import { cleanSubscription, cleanWatchLegs } from "./validate.js";
 import type { Mode } from "./gtfs/lookup.js";
 import { cleanupOldVersions, currentDbPath, DATA_DIR } from "./gtfs/paths.js";
 import { startNsPoller } from "./nsPoller.js";
 import { createAlerts } from "./alerts.js";
 import { buildContext, type AppContext } from "./context.js";
 import { startGtfsUpdater } from "./gtfsUpdater.js";
-import { createJourneyWatcher, type WatchLeg } from "./journeyWatch.js";
-import { cleanJourney, createShareStore } from "./shares.js";
+import { createJourneyWatcher } from "./journeyWatch.js";
 import { createNsRealtime, type Crowd, type TrainRun } from "./nsRealtime.js";
 import type { Journey, PlanPoint, TransitLeg } from "./planner.js";
 import { searchPlaces } from "./places.js";
@@ -138,8 +140,12 @@ function planPoint(params: URLSearchParams, prefix: "from" | "to"): PlanPoint | 
   const lat = Number(params.get(`${prefix}Lat`));
   const lng = Number(params.get(`${prefix}Lng`));
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat === 0) return null;
-  return { name: params.get(`${prefix}Name`) || "Gekozen locatie", lat, lng };
+  return { name: params.get(`${prefix}Name`)?.slice(0, 200) || "Gekozen locatie", lat, lng };
 }
+
+/** Zo ver vooruit mag je plannen; verder staat er weinig in de dienstregeling. */
+const PLAN_AHEAD_S = 62 * 24 * 3600;
+const round5 = (n: number) => Math.round(n * 1e5) / 1e5;
 
 // Meldingen: OVapi (bus/tram/metro, via de poller hieronder) en NS-storingen (trein, eigen timer).
 const alerts = createAlerts(ns ? nsKey : undefined);
@@ -218,8 +224,6 @@ async function enrichTrainLegs(journeys: Journey[]) {
 
 // "Houd me op de hoogte": gevolgde reizen + pushmeldingen. Realtime per reisdeel: NS voor treinen,
 // anders de verwachte tijden van OVapi (met doorgeschoven vertraging als een halte geen update heeft).
-const shares = createShareStore();
-
 const watcher = createJourneyWatcher(async (leg) => {
   if (leg.mode === "train") {
     const nr = ctx.gtfs.lookup(leg.tripId)?.shortName;
@@ -245,48 +249,24 @@ const watcher = createJourneyWatcher(async (leg) => {
   };
 });
 
-/** JSON-body van een POST lezen (max 64 KB). */
-async function readJson(req: IncomingMessage, maxBytes = 64 * 1024): Promise<unknown> {
-  let size = 0;
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size > maxBytes) throw new Error("Body te groot");
-    chunks.push(chunk as Buffer);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-}
-
-type PushSub = { endpoint: string; keys: { p256dh: string; auth: string } };
-const isSubscription = (x: unknown): x is PushSub =>
-  !!x && typeof (x as PushSub).endpoint === "string" && /^https:\/\//.test((x as PushSub).endpoint) && !!(x as PushSub).keys?.p256dh && !!(x as PushSub).keys?.auth;
-
-/** Endpoints voor meldingen (niet-GET). Geeft true als het verzoek is afgehandeld. */
+/** Endpoints voor meldingen (niet alleen GET). Geeft false als het adres niet bestaat. */
 async function handlePush(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
   if (url.pathname === "/api/push/key" && req.method === "GET") {
-    sendJson(res, 200, { publicKey: watcher.publicKey });
-    return true;
-  }
-  if (url.pathname === "/api/push/test" && req.method === "POST") {
-    const body = (await readJson(req)) as { subscription?: unknown };
-    if (!isSubscription(body.subscription)) return sendJson(res, 400, { error: "Ongeldig abonnement" }), true;
-    await watcher.test(body.subscription);
-    sendJson(res, 200, { ok: true });
+    await sendJson(res, 200, { publicKey: watcher.publicKey });
     return true;
   }
   if (url.pathname === "/api/watch" && req.method === "POST") {
-    const body = (await readJson(req)) as { subscription?: unknown; legs?: unknown };
-    if (!isSubscription(body.subscription) || !Array.isArray(body.legs) || body.legs.length === 0 || body.legs.length > 12) {
-      sendJson(res, 400, { error: "Abonnement en reisdelen zijn verplicht" });
-      return true;
-    }
-    sendJson(res, 200, { id: watcher.watch(body.subscription, body.legs as WatchLeg[]) });
+    const body = (await readJson(req)) as { subscription?: unknown; legs?: unknown } | null;
+    const subscription = cleanSubscription(body?.subscription);
+    const legs = cleanWatchLegs(body?.legs);
+    if (!subscription || !legs) throw new HttpError(400, "Ongeldig abonnement of ongeldige reis");
+    await sendJson(res, 200, { id: watcher.watch(subscription, legs) });
     return true;
   }
   const del = url.pathname.match(/^\/api\/watch\/([\w-]+)$/);
   if (del && req.method === "DELETE") {
     watcher.unwatch(del[1]);
-    sendJson(res, 200, { ok: true });
+    await sendJson(res, 200, { ok: true });
     return true;
   }
   return false;
@@ -400,39 +380,55 @@ function parseBbox(value: string | null): [number, number, number, number] | nul
   return parts as [number, number, number, number];
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, cacheSeconds = 0) {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    // Frontend draait tijdens development op een andere poort.
-    "Access-Control-Allow-Origin": "*",
-    // Routes veranderen maar één keer per dag; live posities nooit cachen.
-    "Cache-Control": cacheSeconds ? `public, max-age=${cacheSeconds}` : "no-store",
-  });
-  res.end(JSON.stringify(body));
+// Limieten per bezoeker (IP-adres). Ruim genoeg voor normaal gebruik, ook met een paar mensen op één wifi.
+const limits = {
+  // Zware berekening (~100 ms per reis).
+  plan: createRateLimiter({ perMinute: 30, burst: 40 }),
+  // Zoeken gaat bij elke toetsaanslag.
+  search: createRateLimiter({ perMinute: 120 }),
+  // Meldingen aan- en uitzetten.
+  push: createRateLimiter({ perMinute: 10 }),
+  other: createRateLimiter({ perMinute: 240, burst: 300 }),
+};
+// Voor iedereen samen, zodat de server overeind blijft als iemand met veel adressen tegelijk komt.
+const planTotal = createRateLimiter({ perMinute: 240 });
+// Een dag die nog niet in het geheugen zit, kost ~2 s laden waarin de rest wacht.
+const planNewDay = createRateLimiter({ perMinute: 6 });
+
+function limit(limiter: RateLimiter, key?: string) {
+  const wait = limiter.take(key);
+  if (wait) throw new TooManyRequests(wait);
+}
+
+class TooManyRequests extends HttpError {
+  constructor(readonly retryAfter: number) {
+    super(429, "Te veel verzoeken, probeer het zo opnieuw");
+  }
 }
 
 const server = createServer(async (req, res) => {
   try {
     await handle(req, res);
   } catch (err) {
-    console.error("Fout bij", req.url, err);
-    if (!res.headersSent) sendJson(res, 500, { error: "Interne fout" });
+    const status = err instanceof HttpError ? err.status : err instanceof URIError ? 400 : 500;
+    // Alleen het pad loggen: in de rest van het adres staat waar iemand is of heen gaat.
+    if (status === 500) console.error("Fout bij", req.url?.split("?")[0], err);
+    if (res.headersSent) return;
+    const message = err instanceof HttpError ? err.message : status === 400 ? "Ongeldig adres" : "Interne fout";
+    await sendJson(res, status, { error: message }, 0, err instanceof TooManyRequests ? { "Retry-After": String(err.retryAfter) } : {}).catch(() => {});
   }
 });
+// Trage of halve verzoeken niet eindeloos open laten staan.
+server.headersTimeout = 10_000;
+server.requestTimeout = 20_000;
 
 async function handle(req: IncomingMessage, res: ServerResponse) {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const isPush = url.pathname.startsWith("/api/push/") || url.pathname.startsWith("/api/watch");
+  const ip = clientIp(req);
+  limit(url.pathname === "/api/plan" ? limits.plan : url.pathname === "/api/search" ? limits.search : isPush ? limits.push : limits.other, ip);
 
-  if (url.pathname.startsWith("/api/push/") || url.pathname.startsWith("/api/watch")) {
-    if (await handlePush(req, res, url)) return;
-  }
-  // Reis delen: de reis bewaren onder een willekeurige code, voor een link als /?reis=<code>.
-  if (url.pathname === "/api/share" && req.method === "POST") {
-    const journey = cleanJourney(await readJson(req, 1024 * 1024).catch(() => null));
-    if (!journey) return sendJson(res, 400, { error: "Ongeldige reis" });
-    if (journey.arrival < Date.now() / 1000) return sendJson(res, 400, { error: "Deze reis is al voorbij" });
-    return sendJson(res, 200, { id: shares.create(journey) });
-  }
+  if (isPush && (await handlePush(req, res, url))) return;
   if (req.method !== "GET") return sendJson(res, 405, { error: "Alleen GET" });
 
   if (url.pathname === "/api/health") {
@@ -450,7 +446,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   }
 
   if (url.pathname === "/api/vehicles") {
-    if (!cache) return sendJson(res, 503, { error: "Nog geen data, probeer het zo opnieuw", lastError });
+    if (!cache) return sendJson(res, 503, { error: "Nog geen data, probeer het zo opnieuw" });
 
     const bbox = parseBbox(url.searchParams.get("bbox"));
     if (bbox === "invalid") return sendJson(res, 400, { error: "bbox moet zijn: minLng,minLat,maxLng,maxLat" });
@@ -458,6 +454,11 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     const mode = url.searchParams.get("mode");
 
     const nsState = ns?.state;
+    // Nieuwste van beide bronnen, zodat de frontend ook NS-updates oppikt als OVapi niet veranderde.
+    const updatedAt = Math.max(cache.updatedAt, nsState?.updatedAt ?? 0);
+    // since = `updatedAt` van het vorige antwoord: is er niets nieuws, dan sturen we de lijst niet nog eens.
+    if (Number(url.searchParams.get("since")) === updatedAt) return sendJson(res, 200, { unchanged: true, updatedAt, serverTime: Date.now() });
+
     let vehicles = nsState ? [...cache.vehicles, ...nsState.vehicles] : cache.vehicles;
     if (bbox) {
       const [minLng, minLat, maxLng, maxLat] = bbox;
@@ -466,25 +467,27 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     if (line) vehicles = vehicles.filter((v) => v.line?.toLowerCase() === line.toLowerCase());
     if (mode) vehicles = vehicles.filter((v) => v.mode === mode);
     // Eén of meer ritten (komma-gescheiden): de voertuigen van een geplande reis.
-    const trips = url.searchParams.get("trip")?.split(",").filter(Boolean);
-    if (trips?.length) vehicles = vehicles.filter((v) => v.tripId && trips.includes(v.tripId));
+    const trips = new Set(url.searchParams.get("trip")?.split(",").filter(Boolean));
+    if (trips.size) vehicles = vehicles.filter((v) => v.tripId && trips.has(v.tripId));
     // Paden alleen op verzoek: op landelijk zoomniveau zie je de beweging niet en scheelt het veel data.
     const withPaths = url.searchParams.get("paths") === "1";
     const updates = tripUpdates?.updates;
-    vehicles = vehicles.map(({ path, ...v }) => ({
+    const list = vehicles.map(({ path, stopId: _s, routeId: _r, shapeId: _sh, directionId: _d, routeColor: _c, routeTextColor: _tc, ...v }) => ({
       ...v,
+      // 5 decimalen is ~1 meter; de feed geeft er 15.
+      lat: round5(v.lat),
+      lng: round5(v.lng),
       ...(withPaths && path ? { path } : {}),
       delay: v.tripId ? vehicleDelay(updates?.get(v.tripId), v.currentStopSequence, v.status) : undefined,
     }));
 
     return sendJson(res, 200, {
-      // Nieuwste van beide bronnen, zodat de frontend ook NS-updates oppikt als OVapi niet veranderde.
-      updatedAt: Math.max(cache.updatedAt, nsState?.updatedAt ?? 0),
+      updatedAt,
       // Zodat de frontend zijn klok gelijk kan zetten voor het extrapoleren.
       serverTime: Date.now(),
       feedTimestamp: cache.feedTimestamp,
-      count: vehicles.length,
-      vehicles,
+      count: list.length,
+      vehicles: list,
     });
   }
 
@@ -515,7 +518,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 
   // Zoeken op haltes (eigen dienstregeling) en plaatsen/adressen (PDOK).
   if (url.pathname === "/api/search") {
-    const q = (url.searchParams.get("q") ?? "").trim();
+    const q = (url.searchParams.get("q") ?? "").trim().slice(0, 100);
     if (q.length < 2) return sendJson(res, 200, { stops: [], places: [] });
     const lat = Number(url.searchParams.get("lat"));
     const lng = Number(url.searchParams.get("lng"));
@@ -534,7 +537,11 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     const to = planPoint(url.searchParams, "to");
     if (!from || !to) return sendJson(res, 400, { error: "Van en naar zijn verplicht (halte of coördinaten)" });
     const time = Number(url.searchParams.get("time"));
-    const at = Number.isFinite(time) && time > 0 ? time : Math.floor(Date.now() / 1000);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const at = Number.isFinite(time) && time > 0 ? Math.floor(time) : nowSec;
+    if (at < nowSec - 24 * 3600 || at > nowSec + PLAN_AHEAD_S) throw new HttpError(400, "Kies een tijdstip binnen twee maanden");
+    limit(planTotal);
+    if (!ctx.planner.isLoaded(at)) limit(planNewDay);
     // Standaard vertrekken om `time`; met arriveBy=1 aankomen vóór `time`.
     const arriveBy = url.searchParams.get("arriveBy") === "1";
     // wheelchair=1: alleen via haltes die als rolstoeltoegankelijk bekendstaan.
@@ -560,19 +567,11 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     return sendJson(res, 200, { from, to, time: at, arriveBy, wheelchair: options.wheelchair, journeys, notice });
   }
 
-  const shareMatch = url.pathname.match(/^\/api\/share\/([\w-]{6,40})$/);
-  if (shareMatch) {
-    const journey = shares.get(shareMatch[1]);
-    if (!journey) return sendJson(res, 404, { error: "Deze gedeelde reis bestaat niet (meer)" });
-    // Actuele treintijden, drukte en meldingen, net als bij plannen.
-    await enrichTrainLegs([journey]);
-    addLegAlerts([journey]);
-    return sendJson(res, 200, { journey });
-  }
-
   if (url.pathname === "/api/stops") {
     const bbox = parseBbox(url.searchParams.get("bbox"));
     if (!bbox || bbox === "invalid") return sendJson(res, 400, { error: "bbox is verplicht: minLng,minLat,maxLng,maxLat" });
+    // De kaart vraagt haltes pas vanaf straatniveau; heel Nederland in één keer is niet nodig.
+    if (bbox[2] - bbox[0] > 0.5 || bbox[3] - bbox[1] > 0.5) return sendJson(res, 400, { error: "Gebied te groot, zoom verder in" });
     return sendJson(res, 200, { stops: ctx.stopIndex.inBbox(bbox).map(publicStop) }, 3600);
   }
 
@@ -581,8 +580,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     const stop = ctx.stopIndex.byId(decodeURIComponent(stopMatch[1]));
     if (!stop) return sendJson(res, 404, { error: "Halte niet gevonden" });
     if (!stopMatch[2]) return sendJson(res, 200, publicStop(stop), 3600);
-    const time = Number(url.searchParams.get("time"));
-    const from = Number.isFinite(time) && time > 0 ? time : Math.floor(Date.now() / 1000);
+    const from = Math.floor(Date.now() / 1000);
     const list = ctx.departures.forStop(stop, from, { trains: stop.modes.includes("train") ? await trainBoard(stop.stopIds, "departures") : undefined });
     // Rijdt er de komende 1,5 uur niets? Dan het eerstvolgende vertrek (bv. morgenochtend) erbij.
     const next = list.length === 0 ? ctx.departures.forStop(stop, from, { windowSec: 30 * 3600, limit: 1 })[0] : undefined;
@@ -616,7 +614,8 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   });
 }
 
-server.listen(PORT, () => {
+// Standaard alleen bereikbaar vanaf deze computer; de website (frontend) stuurt /api door.
+server.listen(PORT, process.env.BACKEND_HOST || "127.0.0.1", () => {
   console.log(`API draait op http://localhost:${PORT}/api/vehicles`);
   setTimeout(() => ctx.planner.warm(), 0);
   // Dienstregeling elke nacht bijwerken en zonder herstart overstappen.
